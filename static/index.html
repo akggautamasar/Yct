@@ -1312,7 +1312,13 @@ function renderBooks(books, categoryId) {
   }
   const container = $('#books');
   if (!filtered.length) {
-    container.innerHTML = '<div class="muted">' + (query || newOnly ? 'No books match your filters.' : 'No books saved yet. Tap Sync library.') + '</div>';
+    const category = categoryData.find(item => String(item.id) === String(categoryId));
+    const emptyText = category?.listing_status === 'no_listing'
+      ? 'No book listings returned by YCT. Try refreshing this category later.'
+      : category?.listing_status === 'error'
+      ? 'Category refresh failed. Try refreshing this category.'
+      : 'No books saved yet. Tap Refresh category or Sync library.';
+    container.innerHTML = '<div class="muted">' + (query || newOnly ? 'No books match your filters.' : safeText(emptyText)) + '</div>';
     $('#bookCount').textContent = '0 books';
     return;
   }
@@ -1446,6 +1452,17 @@ async function refreshBooks(cat, requestId, showError, forceRefresh = false) {
     const response = await api('/api/books?' + (cat === 'all' ? 'all=true' : 'cat=' + encodeURIComponent(cat)) + (forceRefresh ? '&refresh=true' : ''));
     if (requestId !== bookLoadRequest || String($('#cat').value) !== String(cat)) return;
     if (!Array.isArray(response)) throw new Error('Invalid catalogue response');
+    if (!response.length && cat !== 'all') {
+      // On-demand indexing may have just recorded a new category status.
+      try {
+        const fresh = await api('/api/categories');
+        if (Array.isArray(fresh)) {
+          categoryData = fresh;
+          writeLocalCache('categories', fresh);
+        }
+      } catch {}
+      if (requestId !== bookLoadRequest || String($('#cat').value) !== String(cat)) return;
+    }
     const names = categoryData.reduce((map, item) => (map[String(item.id)] = item.name, map), {});
     const decorated = response.map(book => ({...book, category_name: book.category_name || names[String(book.category_id)] || ''}));
     writeLocalCache(cat === 'all' ? 'all-books' : 'category.' + cat, decorated);
@@ -2240,6 +2257,10 @@ async function pollLibrary() {
     $('#libStatTotal').textContent = Number(data.books || 0).toLocaleString();
     $('#libStatCategories').textContent = String(data.indexed_categories || 0) + '/' + String(data.categories || 0);
     $('#libStatNew').textContent = Number(data.new_books || 0).toLocaleString();
+    const unavailable = Number(data.no_listing_categories || 0);
+    const failed = Number(data.failed_categories || 0);
+    const partial = Number(data.partial_categories || 0);
+    const summary = [unavailable ? unavailable + ' no listings' : '', failed ? failed + ' failed' : '', partial ? partial + ' partial' : ''].filter(Boolean).join(' · ');
     const running = Boolean(data.running);
     $('#syncLibrary').disabled = running;
     $('#refreshCatalog').disabled = running;
@@ -2247,7 +2268,9 @@ async function pollLibrary() {
       $('#libSyncStatus').textContent = (data.total ? data.processed + '/' + data.total : 'Connecting') + ' · ' + (data.current_category || data.phase || 'Syncing');
       delay = 2500;
     } else if (data.phase === 'error' || data.phase === 'partial') {
-      $('#libSyncStatus').textContent = 'Partial update · ' + (data.errors || []).length + ' issue(s)';
+      $('#libSyncStatus').textContent = 'Partial update · ' + (summary || ((data.errors || []).length + ' issue(s)'));
+    } else if (summary) {
+      $('#libSyncStatus').textContent = summary + ' · Cached books retained';
     } else if (data.last_full_sync) {
       $('#libSyncStatus').textContent = 'Updated ' + new Date(data.last_full_sync * 1000).toLocaleDateString();
     } else {
