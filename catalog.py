@@ -10,6 +10,7 @@ import logging
 import os
 import sqlite3
 import time
+import httpx
 
 import config
 import scraper
@@ -64,6 +65,13 @@ def _initialize():
         columns = {row[1] for row in db.execute("PRAGMA table_info(books)")}
         if "total_pages" not in columns:
             db.execute("ALTER TABLE books ADD COLUMN total_pages INTEGER")
+        cat_columns = {row[1] for row in db.execute("PRAGMA table_info(categories)")}
+        for name, definition in (
+            ("listing_status", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("checked_at", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in cat_columns:
+                db.execute(f"ALTER TABLE categories ADD COLUMN {name} {definition}")
 
 
 _initialize()
@@ -71,8 +79,9 @@ _initialize()
 
 def categories():
     with closing(_connect()) as db, db:
-        return [{"id": int(r["id"]), "name": r["name"]}
-                for r in db.execute("SELECT id,name FROM categories ORDER BY name COLLATE NOCASE")]
+        return [dict(r) for r in db.execute(
+            "SELECT id,name,indexed_at,listing_status,checked_at FROM categories ORDER BY name COLLATE NOCASE"
+        )]
 
 
 def _upsert_categories(rows):
@@ -88,6 +97,36 @@ def _indexed(category_id):
     with closing(_connect()) as db, db:
         row = db.execute("SELECT indexed_at FROM categories WHERE id=?", (category_id,)).fetchone()
         return bool(row and row["indexed_at"])
+
+
+def _record_listing(category_id, state):
+    with closing(_connect()) as db, db:
+        db.execute("UPDATE categories SET listing_status=?,checked_at=? WHERE id=?",
+                   (state, int(time.time()), category_id))
+        db.execute("INSERT INTO catalog_meta(key,value) VALUES('revision','1') "
+                   "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
+
+
+def _recent_no_listing(category_id):
+    with closing(_connect()) as db, db:
+        row = db.execute("SELECT listing_status,checked_at FROM categories WHERE id=?",
+                         (category_id,)).fetchone()
+        return bool(row and row["listing_status"] == "no_listing"
+                    and time.time() - row["checked_at"] < REFRESH_HOURS * 3600)
+
+
+async def _fetch_listing(category_id):
+    for attempt in range(3):
+        try:
+            return await scraper.get_books_in_category(category_id)
+        except httpx.HTTPError as exc:
+            retry = isinstance(exc, httpx.TransportError) or (
+                isinstance(exc, httpx.HTTPStatusError)
+                and exc.response.status_code in (500, 502, 503, 504)
+                and not exc.response.headers.get("Retry-After"))
+            if not retry or attempt == 2:
+                raise
+            await asyncio.sleep(2 ** attempt)
 
 
 def _existing_ids(category_id):
@@ -180,7 +219,10 @@ def status():
     with closing(_connect()) as db, db:
         row = db.execute(
             "SELECT COUNT(*) AS categories,"
-            "SUM(CASE WHEN indexed_at>0 THEN 1 ELSE 0 END) AS indexed "
+            "SUM(CASE WHEN indexed_at>0 THEN 1 ELSE 0 END) AS indexed,"
+            "SUM(CASE WHEN listing_status='no_listing' THEN 1 ELSE 0 END) AS no_listing,"
+            "SUM(CASE WHEN listing_status='error' THEN 1 ELSE 0 END) AS failed,"
+            "SUM(CASE WHEN listing_status='partial' THEN 1 ELSE 0 END) AS partial "
             "FROM categories"
         ).fetchone()
         total_books = db.execute("SELECT COUNT(DISTINCT book_id) FROM books").fetchone()[0]
@@ -192,6 +234,9 @@ def status():
         **_state,
         "categories": int(row["categories"]),
         "indexed_categories": int(row["indexed"] or 0),
+        "no_listing_categories": int(row["no_listing"] or 0),
+        "failed_categories": int(row["failed"] or 0),
+        "partial_categories": int(row["partial"] or 0),
         "books": int(total_books),
         "new_books": int(new_books),
         "revision": int(_get_meta("revision") or 0),
@@ -217,7 +262,19 @@ async def ensure_categories(force=False):
 
 async def sync_category(category_id):
     """Fetch just the missing book details; never erase saved metadata."""
-    raw = await scraper.get_books_in_category(category_id)
+    try:
+        raw = await _fetch_listing(category_id)
+    except RuntimeError as exc:
+        # This exact parser result is not evidence that the category is empty.
+        # Keep existing books and the previous successful index timestamp.
+        if str(exc).startswith(f"No book detail links found for category {category_id};"):
+            await asyncio.to_thread(_record_listing, category_id, "no_listing")
+            return 0
+        await asyncio.to_thread(_record_listing, category_id, "error")
+        raise
+    except Exception:
+        await asyncio.to_thread(_record_listing, category_id, "error")
+        raise
     existing = await asyncio.to_thread(_existing_ids, category_id)
     new = [item for item in raw if int(item["detail_id"]) not in existing]
     semaphore = asyncio.Semaphore(3)
@@ -242,13 +299,16 @@ async def sync_category(category_id):
         # Do not stamp an initially empty category as fully indexed if
         # every detail lookup failed; a future refresh can recover it.
         if not existing and not good:
+            await asyncio.to_thread(_record_listing, category_id, "error")
             raise RuntimeError(f"Could not resolve book details in category {category_id}")
-    return await asyncio.to_thread(_save_books, category_id, good)
+    added = await asyncio.to_thread(_save_books, category_id, good)
+    await asyncio.to_thread(_record_listing, category_id, "partial" if len(good) < len(new) else "populated")
+    return added
 
 
 async def ensure_books(category_id):
     saved = books(category_id)
-    if saved or _indexed(category_id):
+    if saved or _indexed(category_id) or _recent_no_listing(category_id):
         return saved
     if not await scraper.ensure_login():
         raise RuntimeError("YCT is unavailable and this category has not been indexed")
@@ -287,6 +347,8 @@ async def _run_sync(category_id):
             _state["processed"] += 1
             await asyncio.sleep(0.6)  # modest inter-category pacing
         if not _state["errors"]:
+            # A scan with unavailable listings is complete as an attempt, not
+            # proof that all categories were successfully indexed.
             if category_id is None:
                 await asyncio.to_thread(_set_meta, "last_full_sync", int(time.time()))
             _state["phase"] = "complete"
