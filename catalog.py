@@ -346,9 +346,10 @@ async def _run_sync(category_id):
                     _state["errors"].append(f'{item["name"]}: {type(exc).__name__}')
             _state["processed"] += 1
             await asyncio.sleep(0.6)  # modest inter-category pacing
-        if not _state["errors"]:
-            # A scan with unavailable listings is complete as an attempt, not
-            # proof that all categories were successfully indexed.
+        target_ids = {item["id"] for item in targets}
+        incomplete = any(row["id"] in target_ids and row["listing_status"] in
+                         ("no_listing", "partial", "error") for row in categories())
+        if not _state["errors"] and not incomplete:
             if category_id is None:
                 await asyncio.to_thread(_set_meta, "last_full_sync", int(time.time()))
             _state["phase"] = "complete"
